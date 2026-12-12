@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' https:; img-src data:; base-uri 'none'; form-action 'none'">
+<title>Genesis Portal link</title>
+<meta name="description" content="Opens a page in the Genesis Portal">
+<meta property="og:site_name" content="Genesis Portal">
+<meta property="og:title" content="Genesis Portal link">
+<meta property="og:description" content="Opens a page in the Genesis Portal">
+<meta name="theme-color" content="#0b0b14">
+<style>
+  html,body{margin:0;height:100%;background:#0b0b14;color:#e8e8f0;font:15px/1.5 system-ui,-apple-system,sans-serif}
+  main{min-height:100%;display:grid;place-items:center;text-align:center;padding:24px;box-sizing:border-box}
+  h1{font-size:20px;font-weight:600;margin:0 0 8px}
+  p{margin:4px 0;color:#a9a9bd}
+  .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#9b8cff;margin:0 3px;animation:b 1.2s infinite}
+  .dot:nth-child(2){animation-delay:.2s}.dot:nth-child(3){animation-delay:.4s}
+  @keyframes b{0%,80%,100%{opacity:.25}40%{opacity:1}}
+  button{margin-top:16px;background:#9b8cff;color:#0b0b14;border:0;border-radius:10px;padding:10px 18px;font:600 15px system-ui;cursor:pointer}
+  @media (prefers-reduced-motion:reduce){.dot{animation:none;opacity:.7}}
+</style>
+</head>
+<body>
+<main><div id="box">
+  <h1 id="title">Finding an open door…</h1>
+  <p id="sub"><span class="dot"></span><span class="dot"></span><span class="dot"></span></p>
+</div></main>
+<script>
+/*
+ * PORTAL FINDER — a routing table and an inventory of doors.
+ *
+ * A portal link (…/v/etym[/x]) points here instead of at one gateway domain. This page checks the known
+ * gateways, keeps only those that prove they are a Genesis portal (a fresh record signed by the key their
+ * identity comes from, listing that domain, and — once known — the same identity as before, so a squatter
+ * on an expired domain is skipped), and sends the visitor through the best live one to etym.vibez.
+ * It learns new doors from every gateway it reaches. No server, no logs, no trackers.
+ */
+(function () {
+  'use strict';
+  var W = typeof window !== 'undefined' ? window : globalThis;
+  var SCHEME = W.__FINDER_SCHEME__ || 'https';
+  var TLDS = 'vibez|sovereign|mesh|unity|peace|frequency|agent';
+  var LINK_RE = new RegExp('^/v/([a-z0-9-]{1,63})(\\.(?:' + TLDS + '))?(/[^?#]*)?/?$', 'i');
+  var NAME_RE = new RegExp('^([a-z0-9-]{1,63})\\.(' + TLDS + ')$');
+  var DOMAIN_RE = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(:\d{1,5})?$/;
+  var STORE_KEY = 'genesis.finder.v1';
+  var MAX_SKEW_MS = 24 * 3600 * 1000;
+  var PROBE_MS = 4500, PREFER_MS = 2500, LEARN_MS = 800, MAX_PROBES = 16;
+  // Fallback inventory, used when gateways.json can't be read. Keep in step with gateways.json.
+  var EMBEDDED = [
+    { domain: 'genesisportal.world', identity: null },
+    { domain: 'echoglobe.world', identity: null }
+  ];
+
+  function cleanSub(s) {
+    s = String(s || '/');
+    if (s.charAt(0) !== '/' || s.indexOf('//') === 0 || s.length > 512 || /[\s"<>\\]/.test(s)) return '/';
+    return s;
+  }
+
+  /** Which page the link asks for: /v/etym[.tld][/x], #/v/…, or ?name=etym.vibez&path=/x */
+  function finderBase(loc) {
+    return /^\/portal-finder(?:\/|$)/.test(loc.pathname || '') ? '/portal-finder' : '';
+  }
+  function parseTarget(loc) {
+    var q = new URLSearchParams(loc.search || '');
+    var n = String(q.get('name') || '').toLowerCase().trim();
+    if (n) {
+      var mm = NAME_RE.exec(n);
+      if (!mm) return null;
+      return { label: mm[1], tld: '.' + mm[2], sub: cleanSub(q.get('path') || '/') };
+    }
+    var p = (loc.pathname || '/').slice(finderBase(loc).length);
+    if (String(loc.hash || '').indexOf('#/v/') === 0) p = loc.hash.slice(1).split('?')[0];
+    var m = LINK_RE.exec(p);
+    if (!m) return null;
+    var sub = '/';
+    if (m[3]) { try { sub = decodeURIComponent(m[3]); } catch (e) { sub = '/'; } }
+    return { label: m[1].toLowerCase(), tld: (m[2] || '.vibez').toLowerCase(), sub: cleanSub(sub) };
+  }
+
+  function linkPath(t) {
+    var sub = t.sub === '/' ? '' : t.sub.split('/').map(encodeURIComponent).join('/');
+    return '/v/' + t.label + (t.tld === '.vibez' ? '' : t.tld) + sub;
+  }
+
+  function hexToBytes(h) {
+    if (!/^([0-9a-f]{2})+$/i.test(h)) throw new Error('hex');
+    var out = new Uint8Array(h.length / 2);
+    for (var i = 0; i < out.length; i++) out[i] = parseInt(h.substr(i * 2, 2), 16);
+    return out;
+  }
+  function b64ToBytes(s) { var bin = atob(s); var out = new Uint8Array(bin.length); for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i); return out; }
+  function sha256hex(bytes) {
+    return crypto.subtle.digest('SHA-256', bytes).then(function (d) {
+      return Array.prototype.map.call(new Uint8Array(d), function (x) { return ('0' + x.toString(16)).slice(-2); }).join('');
+    });
+  }
+
+  /**
+   * Is this a real Genesis portal answering for `domain`? Same rules as the gateway resolver on the nodes.
+   * Resolves true (signature checked), 'unverified' (browser has no Ed25519; every other check passed), or false.
+   */
+  function verifyRecord(r, domain, pin, now) {
+    return Promise.resolve().then(function () {
+      if (!r || typeof r !== 'object' || !r.publicKey || !r.signature || !r.identity) return false;
+      if (!Array.isArray(r.domains) || r.domains.length > 32 || r.domains.indexOf(domain) < 0) return false;
+      if (!isFinite(Number(r.ts)) || Math.abs((now || Date.now()) - Number(r.ts)) > MAX_SKEW_MS) return false;   // stops a replayed old record
+      if (pin && pin !== r.identity) return false;                                                               // the domain changed hands
+      var der = b64ToBytes(String(r.publicKey));
+      return sha256hex(der).then(function (h) {
+        if (h.slice(0, 32) !== r.identity) return false;
+        var msg = new TextEncoder().encode('genesis:gateway:v1|' + r.identity + '|' + r.domains.join(',') + '|' + (r.onion || '') + '|' + r.ts);
+        return crypto.subtle.importKey('spki', der, { name: 'Ed25519' }, false, ['verify']).then(function (key) {
+          return crypto.subtle.verify({ name: 'Ed25519' }, key, hexToBytes(String(r.signature)), msg);
+        }, function () { return 'unverified'; });
+      });
+    }).catch(function () { return false; });
+  }
+
+  function fetchJson(url, ms) {
+    var ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    var t = setTimeout(function () { if (ctl) ctl.abort(); }, ms);
+    return fetch(url, { signal: ctl && ctl.signal, cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer', headers: { accept: 'application/json' } })
+      .then(function (res) { return res.ok ? res.json() : null; })
+      .catch(function () { return null; })
+      .then(function (j) { clearTimeout(t); return j; });
+  }
+
+  function probe(g) {
+    return fetchJson(SCHEME + '://' + g.domain + '/.well-known/genesis-gateway', PROBE_MS).then(function (rec) {
+      return verifyRecord(rec, g.domain, g.identity).then(function (v) {
+        return v ? { domain: g.domain, identity: rec.identity, verified: v === true } : null;
+      });
+    });
+  }
+
+  /** Probe in parallel; take the best-ranked success, preferring signature-checked doors. */
+  function choose(list) {
+    list = list.slice(0, MAX_PROBES);
+    return new Promise(function (resolve) {
+      if (!list.length) return resolve(null);
+      var results = new Array(list.length), done = 0, settled = false, start = Date.now();
+      function pick(final) {
+        if (settled) return;
+        var waitingAbove = false, fallback = null;
+        for (var i = 0; i < results.length; i++) {
+          if (results[i] === undefined) { waitingAbove = true; if (!final && Date.now() - start < PREFER_MS) return; continue; }
+          var r = results[i];
+          if (r && r.verified && !waitingAbove) { settled = true; return resolve(r); }
+          if (r && r.verified && (final || Date.now() - start >= PREFER_MS)) { settled = true; return resolve(r); }
+          if (r && !fallback) fallback = r;
+        }
+        if (final || done === list.length) { settled = true; resolve(fallback); }
+      }
+      list.forEach(function (g, i) {
+        probe(g).then(function (r) { results[i] = r; done++; pick(done === list.length); });
+      });
+      setTimeout(function () { pick(false); }, PREFER_MS + 10);
+      setTimeout(function () { pick(true); }, PROBE_MS + 200);
+    });
+  }
+
+  function normDomain(d) { d = String(d || '').toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, ''); return DOMAIN_RE.test(d) && !/\.onion$/.test(d) ? d : null; }
+
+  /** Owner's list first (in order), then what earlier visits learned, freshest first. */
+  function mergeInventory(owner, cached) {
+    var seen = {}, out = [];
+    function add(g, from) {
+      var d = normDomain(g && (g.domain || g.url)); if (!d || seen[d]) { if (d && seen[d] && !seen[d].identity && g.identity) seen[d].identity = g.identity; return; }
+      var e = { domain: d, identity: (g.identity && /^[0-9a-f]{32}$/.test(g.identity)) ? g.identity : null, lastOk: g.lastOk || 0, from: from };
+      seen[d] = e; out.push(e);
+    }
+    (owner || []).forEach(function (g) { add(g, 'owner'); });
+    (cached || []).slice().sort(function (a, b) { return (b.lastOk || 0) - (a.lastOk || 0); }).forEach(function (g) { add(g, 'learned'); });
+    return out;
+  }
+
+  function loadCache(ls) { try { var j = JSON.parse(ls.getItem(STORE_KEY) || '{}'); return Array.isArray(j.gateways) ? j.gateways : []; } catch (e) { return []; } }
+  function saveCache(ls, list) { try { ls.setItem(STORE_KEY, JSON.stringify({ gateways: list.slice(0, 200) })); } catch (e) {} }
+
+  /** Learn doors from a live gateway's directory (each listed with the identity it proved). */
+  function learnFrom(domain) {
+    return fetchJson(SCHEME + '://' + domain + '/api/resolve/gateways', LEARN_MS).then(function (j) {
+      var found = [];
+      if (j && Array.isArray(j.gateways)) j.gateways.forEach(function (g) { if (g && !g.onion && g.url) found.push({ domain: g.url, identity: g.identity || null, lastOk: g.lastOk || 0 }); });
+      return found;
+    });
+  }
+
+  function run(env) {
+    var loc = env.location, ls = env.localStorage, show = env.show || function () {}, go = env.go;
+    var t = parseTarget(loc);
+    if (!t) { show('Not a portal link', 'Portal links look like …/v/name'); return Promise.resolve({ status: 'bad-link' }); }
+    var shownName = t.label + t.tld + (t.sub === '/' ? '' : t.sub);
+    show('Opening ' + shownName, null);
+    var ownerList = env.fetchOwnerList ? env.fetchOwnerList() : fetchJson(finderBase(loc) + '/gateways.json', 2000).then(function (j) { return j && Array.isArray(j.gateways) ? j.gateways : null; });
+    return ownerList.then(function (owner) {
+      var cached = loadCache(ls);
+      var inventory = mergeInventory(owner || EMBEDDED, cached);
+      return choose(inventory).then(function (door) {
+        if (!door) { show('No open door right now', 'Every known Genesis gateway is unreachable. Try again in a moment.', true); return { status: 'none', tried: inventory.length }; }
+        return learnFrom(door.domain).then(function (learned) {
+          var now = Date.now();
+          var merged = mergeInventory([{ domain: door.domain, identity: door.identity, lastOk: now }], cached.concat(learned));
+          merged.forEach(function (e) { if (e.domain === door.domain) { e.identity = door.identity; e.lastOk = now; } });
+          saveCache(ls, merged);
+          var to = SCHEME + '://' + door.domain + linkPath(t);
+          go(to);
+          return { status: 'ok', to: to, door: door, learned: learned.length };
+        });
+      });
+    });
+  }
+
+  var api = { parseTarget: parseTarget, linkPath: linkPath, verifyRecord: verifyRecord, mergeInventory: mergeInventory, choose: choose, run: run, EMBEDDED: EMBEDDED, STORE_KEY: STORE_KEY };
+  W.PortalFinder = api;
+
+  if (typeof document !== 'undefined' && !W.__FINDER_TEST__) {
+    var memStore = { getItem: function () { return null; }, setItem: function () {} };
+    var store; try { store = W.localStorage; store.getItem(STORE_KEY); } catch (e) { store = memStore; }
+    run({
+      location: W.location,
+      localStorage: store,
+      go: function (to) { W.location.replace(to); },
+      show: function (title, sub, retry) {
+        document.getElementById('title').textContent = title;
+        var s = document.getElementById('sub');
+        if (sub !== null) {
+          s.textContent = sub;
+          if (retry) { var b = document.createElement('button'); b.textContent = 'Try again'; b.onclick = function () { W.location.reload(); }; document.getElementById('box').appendChild(b); }
+        }
+      }
+    });
+  }
+})();
+</script>
+</body>
+</html>

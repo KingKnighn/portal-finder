@@ -1,0 +1,7 @@
+{
+  "note": "Doors to the portal, best first. identity = the portal identity each domain must prove (from https://<domain>/.well-known/genesis-gateway, field 'identity'). Fill it in to pin a domain so a squatter on an expired one is skipped; null = accept any real Genesis portal on that domain.",
+  "gateways": [
+    { "domain": "genesisportal.world", "identity": null },
+    { "domain": "echoglobe.world", "identity": null }
+  ]
+}
